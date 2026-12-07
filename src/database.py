@@ -3,8 +3,8 @@ import unicodedata
 from pathlib import Path
 
 
-class DatabaseError(Exception):
-    """Exceção de domínio para falhas de integridade ou operação no SQLite."""
+class StorageError(Exception):
+    """Exceção de domínio para falhas de conexão, integridade ou operação no SQLite."""
 
 
 def normalize_text(text: str) -> str:
@@ -22,16 +22,30 @@ def escape_like_prefix(prefix: str) -> str:
     return normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def get_connection(db_path: Path) -> sqlite3.Connection:
-    """Abre conexão com o SQLite e ativa a verificação de chaves estrangeiras."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+def get_connection(db_path: Path | str) -> sqlite3.Connection:
+    """Abre conexão com o SQLite e ativa a verificação de chaves estrangeiras.
+
+    Raises:
+        StorageError: Se não for possível criar o diretório ou abrir o banco de dados.
+    """
+    try:
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+    except (OSError, sqlite3.Error) as err:
+        raise StorageError(
+            f"Não foi possível abrir o banco de dados '{db_path}': {err}"
+        ) from err
 
 
 def init_tables(conn: sqlite3.Connection) -> None:
-    """Cria as tabelas estados e municipios caso ainda não existam."""
+    """Cria as tabelas estados e municipios e o índice da FK caso ainda não existam.
+
+    Raises:
+        StorageError: Se houver falha operacional ao criar as estruturas no banco.
+    """
     try:
         with conn:
             conn.execute(
@@ -54,9 +68,15 @@ def init_tables(conn: sqlite3.Connection) -> None:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_municipios_estado_id
+                ON municipios (estado_id);
+                """
+            )
     except sqlite3.OperationalError as err:
-        raise DatabaseError(
-            f"Erro operacional ao inicializar tabelas no banco: {err}"
+        raise StorageError(
+            f"Falha operacional ao inicializar tabelas no banco: {err}"
         ) from err
 
 
@@ -66,7 +86,7 @@ def save_data(
     """Persiste estados e municípios com INSERT OR IGNORE e retorna contagens reais.
 
     Raises:
-        DatabaseError: Em violações de integridade referencial (FK) ou falhas de I/O/lock.
+        StorageError: Em violações de integridade referencial (FK) ou falhas operacionais.
     """
     estados_inseridos = 0
     municipios_inseridos = 0
@@ -101,13 +121,11 @@ def save_data(
                 )
                 municipios_inseridos += cursor.rowcount
     except sqlite3.IntegrityError as err:
-        raise DatabaseError(
+        raise StorageError(
             f"Violação de integridade ao gravar dados (transação revertida): {err}"
         ) from err
     except sqlite3.OperationalError as err:
-        raise DatabaseError(
-            f"Falha operacional no banco de dados (disco ou arquivo travado): {err}"
-        ) from err
+        raise StorageError(f"Falha operacional no banco de dados: {err}") from err
 
     return {
         "estados_inseridos": estados_inseridos,
