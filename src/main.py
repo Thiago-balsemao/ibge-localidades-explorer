@@ -37,11 +37,18 @@ def export_stats_to_csv(stats: list[tuple[str, str, int]], filepath: Path) -> No
 
 
 def fetch_ibge_dataset(target_ufs: tuple[str, ...]) -> tuple[list[dict], list[dict]]:
-    """Busca na API do IBGE apenas os estados selecionados e seus municípios."""
+    """Busca na API do IBGE os estados alvo e todos os seus municípios."""
     todos_estados = get_estados()
     estados_selecionados = [
         estado for estado in todos_estados if estado["sigla"] in target_ufs
     ]
+
+    encontradas = {estado["sigla"] for estado in estados_selecionados}
+    faltantes = sorted(set(target_ufs) - encontradas)
+    if faltantes:
+        raise IBGEApiError(
+            f"Estados não encontrados na resposta da API do IBGE: {', '.join(faltantes)}."
+        )
 
     municipios: list[dict] = []
     for estado in estados_selecionados:
@@ -51,11 +58,11 @@ def fetch_ibge_dataset(target_ufs: tuple[str, ...]) -> tuple[list[dict], list[di
 
 
 def prompt_search_prefix() -> str | None:
-    """Solicita o prefixo de busca ao usuário tratando entrada vazia, Ctrl+C e Ctrl+D."""
+    """Solicita o prefixo de busca ao usuário tratando entrada vazia e EOF."""
     try:
         termo = input("\nDigite o início do nome de um município para buscar: ").strip()
-    except (KeyboardInterrupt, EOFError):
-        print("\nEntrada interrompida pelo usuário. Busca cancelada.")
+    except EOFError:
+        print("\nEntrada encerrada (EOF). Busca cancelada.")
         return None
 
     if not termo:
@@ -65,71 +72,85 @@ def prompt_search_prefix() -> str | None:
     return termo
 
 
-def main() -> None:
-    """Ponto de entrada da aplicação CLI."""
+def print_report(
+    resumo_gravacao: dict[str, int],
+    stats: list[tuple[str, str, int]],
+    lideres: list[tuple[str, str, int]],
+    totais: dict[str, int],
+) -> None:
+    """Exibe no terminal o resumo da persistência e das consultas analíticas."""
+    print("\n--- Resumo da Persistência ---")
+    print(
+        f"Estados    -> inseridos: {resumo_gravacao['estados_inseridos']} | "
+        f"ignorados: {resumo_gravacao['estados_ignorados']}"
+    )
+    print(
+        f"Municípios -> inseridos: {resumo_gravacao['municipios_inseridos']} | "
+        f"ignorados: {resumo_gravacao['municipios_ignorados']}"
+    )
+
+    print("\n--- Total de Municípios por Estado ---")
+    for sigla, nome_estado, total in stats:
+        print(f"{sigla} ({nome_estado}): {total}")
+
+    print("\n--- Estado(s) com Mais Municípios ---")
+    if not lideres:
+        print("Nenhum estado encontrado no banco.")
+    elif len(lideres) > 1:
+        nomes = ", ".join(f"{s} ({n})" for s, n, _ in lideres)
+        print(f"Empate registrado ({lideres[0][2]} municípios cada): {nomes}")
+    else:
+        sigla, nome_estado, total = lideres[0]
+        print(f"{sigla} ({nome_estado}) com {total} municípios")
+
+    print("\n--- Total Geral no Banco ---")
+    print(f"Estados: {totais['estados']} | Municípios: {totais['municipios']}")
+
+
+def run() -> None:
+    """Executa o pipeline completo de coleta, persistência, relatório e busca."""
     print("Coletando dados da API de Localidades do IBGE (RS, SP, MG)...")
 
-    # ValueError não é capturado intencionalmente: indica violação de contrato interno
-    # no código Python e deve expor traceback para diagnóstico durante o desenvolvimento.
+    # ValueError não é capturado intencionalmente: indica bug de contrato interno
+    # no código Python e deve expor traceback para diagnóstico.
+    estados, municipios = fetch_ibge_dataset(TARGET_UFS)
+
+    with contextlib.closing(get_connection(DB_PATH)) as conn:
+        init_tables(conn)
+        resumo_gravacao = save_data(conn, estados, municipios)
+        stats = get_municipios_por_estado_stats(conn)
+        lideres = get_estados_lideres(conn)
+        totais = get_total_registros(conn)
+
+    print_report(resumo_gravacao, stats, lideres, totais)
+    export_stats_to_csv(stats, CSV_PATH)
+    print(f"\nResumo exportado com sucesso para: {CSV_PATH}")
+
+    prefixo = prompt_search_prefix()
+    if prefixo is not None:
+        with contextlib.closing(get_connection(DB_PATH)) as conn:
+            encontrados = search_municipios_by_prefix(conn, prefixo)
+        print(f"\n--- Resultados da Busca por '{prefixo}' ({len(encontrados)}) ---")
+        if not encontrados:
+            print("Nenhum município encontrado com esse prefixo.")
+        else:
+            for nome_mun, sigla_uf in encontrados:
+                print(f"- {nome_mun} ({sigla_uf})")
+
+
+def main() -> None:
+    """Ponto de entrada CLI com tratamento centralizado de falhas."""
     try:
-        estados, municipios = fetch_ibge_dataset(TARGET_UFS)
+        run()
     except IBGEApiError as err:
         print(f"[ERRO DE API] {err}", file=sys.stderr)
         sys.exit(1)
-
-    try:
-        with contextlib.closing(get_connection(DB_PATH)) as conn:
-            init_tables(conn)
-            resumo_gravacao = save_data(conn, estados, municipios)
-
-            print("\n--- Resumo da Persistência ---")
-            print(
-                f"Estados   -> inseridos: {resumo_gravacao['estados_inseridos']} | "
-                f"ignorados: {resumo_gravacao['estados_ignorados']}"
-            )
-            print(
-                f"Municípios -> inseridos: {resumo_gravacao['municipios_inseridos']} | "
-                f"ignorados: {resumo_gravacao['municipios_ignorados']}"
-            )
-
-            stats = get_municipios_por_estado_stats(conn)
-            print("\n--- Total de Municípios por Estado ---")
-            for sigla, nome_estado, total in stats:
-                print(f"{sigla} ({nome_estado}): {total}")
-
-            lideres = get_estados_lideres(conn)
-            print("\n--- Estado(s) com Mais Municípios ---")
-            if not lideres:
-                print("Nenhum estado encontrado no banco.")
-            elif len(lideres) > 1:
-                nomes = ", ".join(f"{s} ({n})" for s, n, _ in lideres)
-                print(f"Empate registrado ({lideres[0][2]} municípios cada): {nomes}")
-            else:
-                sigla, nome_estado, total = lideres[0]
-                print(f"{sigla} ({nome_estado}) com {total} municípios")
-
-            totais = get_total_registros(conn)
-            print("\n--- Total Geral no Banco ---")
-            print(f"Estados: {totais['estados']} | Municípios: {totais['municipios']}")
-
-            export_stats_to_csv(stats, CSV_PATH)
-            print(f"\nResumo exportado com sucesso para: {CSV_PATH}")
-
-            prefixo = prompt_search_prefix()
-            if prefixo is not None:
-                encontrados = search_municipios_by_prefix(conn, prefixo)
-                print(
-                    f"\n--- Resultados da Busca por '{prefixo}' ({len(encontrados)}) ---"
-                )
-                if not encontrados:
-                    print("Nenhum município encontrado com esse prefixo.")
-                else:
-                    for nome_mun, sigla_uf in encontrados:
-                        print(f"- {nome_mun} ({sigla_uf})")
-
     except StorageError as err:
         print(f"[ERRO DE BANCO/ARQUIVO] {err}", file=sys.stderr)
         sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nExecução interrompida pelo usuário (Ctrl+C).", file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":
