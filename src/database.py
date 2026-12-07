@@ -177,10 +177,13 @@ def search_municipios_by_prefix(
     conn: sqlite3.Connection, prefixo: str
 ) -> list[tuple[str, str]]:
     """Busca municípios cujo nome inicia com o prefixo informado (sem acento/case)."""
-    if not prefixo or not prefixo.strip():
+    if not prefixo:
         return []
 
     escaped_prefix = escape_like_prefix(prefixo)
+    if not escaped_prefix:
+        return []
+
     pattern = f"{escaped_prefix}%"
 
     # Em Python '\\' representa uma única barra invertida '\' na query SQL final
@@ -190,7 +193,7 @@ def search_municipios_by_prefix(
         FROM municipios m
         INNER JOIN estados e ON e.id = m.estado_id
         WHERE m.nome_normalizado LIKE ? ESCAPE '\\'
-        ORDER BY m.nome ASC;
+        ORDER BY m.nome_normalizado ASC, m.nome ASC;
         """,
         (pattern,),
     )
