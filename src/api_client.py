@@ -12,10 +12,10 @@ class IBGEApiError(Exception):
 
 
 def fetch_json(url: str, timeout: float = 10.0) -> list[dict]:
-    """Busca uma URL via HTTP GET e garante retorno no formato list[dict].
+    """Busca uma URL via HTTP GET e exige retorno no formato list[dict] não vazio.
 
     Raises:
-        IBGEApiError: Em falhas de rede, HTTP, timeout, decodificação ou formato inesperado.
+        IBGEApiError: Em falhas de rede, HTTP, timeout, decodificação ou lista vazia/inválida.
     """
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
@@ -30,7 +30,7 @@ def fetch_json(url: str, timeout: float = 10.0) -> list[dict]:
                 f"Tempo limite ({timeout}s) excedido ao acessar {url}."
             ) from err
         raise IBGEApiError(f"Falha de conexão ao acessar {url}: {err.reason}") from err
-    except (TimeoutError, http.client.IncompleteRead, OSError) as err:
+    except (http.client.HTTPException, OSError) as err:
         raise IBGEApiError(
             f"Conexão interrompida durante leitura de {url}: {err}"
         ) from err
@@ -56,49 +56,72 @@ def fetch_json(url: str, timeout: float = 10.0) -> list[dict]:
     return data
 
 
-def _extract_fields(
-    items: list[dict], required_keys: tuple[str, ...], context: str
+def _validate_fields(
+    items: list[dict], str_keys: tuple[str, ...], context: str
 ) -> None:
-    """Valida que todos os dicionários possuem as chaves obrigatórias."""
+    """Garante que 'id' é int (não bool) e que os campos textuais são str não vazias."""
     for item in items:
-        missing = [k for k in required_keys if k not in item]
-        if missing:
+        item_id = item.get("id")
+        if not isinstance(item_id, int) or isinstance(item_id, bool):
             raise IBGEApiError(
-                f"Campos ausentes ({', '.join(missing)}) na resposta de {context}."
+                f"Campo 'id' inválido ou ausente na resposta de {context}."
             )
+
+        for key in str_keys:
+            val = item.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise IBGEApiError(
+                    f"Campo '{key}' inválido ou vazio na resposta de {context}."
+                )
 
 
 def get_estados(timeout: float = 10.0) -> list[dict]:
-    """Retorna a lista de estados brasileiros com id, sigla e nome."""
+    """Retorna a lista de estados brasileiros com id, sigla e nome.
+
+    Raises:
+        IBGEApiError: Se a API falhar ou retornar registros com campos inválidos.
+    """
     url = f"{BASE_URL}/estados"
     raw_estados = fetch_json(url, timeout=timeout)
-    _extract_fields(raw_estados, ("id", "sigla", "nome"), "estados")
+    _validate_fields(raw_estados, ("sigla", "nome"), "estados")
     return [
         {
             "id": estado["id"],
-            "sigla": estado["sigla"],
-            "nome": estado["nome"],
+            "sigla": estado["sigla"].strip(),
+            "nome": estado["nome"].strip(),
         }
         for estado in raw_estados
     ]
 
 
 def get_municipios_por_estado(estado: dict, timeout: float = 10.0) -> list[dict]:
-    """Retorna os municípios de um estado a partir do dicionário do estado."""
-    if "id" not in estado or "sigla" not in estado:
-        raise IBGEApiError(
-            "Dicionário de estado inválido: chaves 'id' e 'sigla' são obrigatórias."
+    """Retorna os municípios de um estado a partir do dicionário do estado.
+
+    Raises:
+        ValueError: Se o dicionário de estado não contiver 'id' (int) e 'sigla' (str).
+        IBGEApiError: Se a API falhar ou retornar registros com campos inválidos.
+    """
+    estado_id = estado.get("id")
+    sigla = estado.get("sigla")
+    if (
+        not isinstance(estado_id, int)
+        or isinstance(estado_id, bool)
+        or not isinstance(sigla, str)
+        or not sigla.strip()
+    ):
+        raise ValueError(
+            "Dicionário de estado inválido: 'id' (int) e 'sigla' (str) obrigatórios."
         )
 
-    uf_encoded = urllib.parse.quote(str(estado["sigla"]), safe="")
+    uf_encoded = urllib.parse.quote(sigla.strip(), safe="")
     url = f"{BASE_URL}/estados/{uf_encoded}/municipios"
     raw_municipios = fetch_json(url, timeout=timeout)
-    _extract_fields(raw_municipios, ("id", "nome"), f"municípios de {estado['sigla']}")
+    _validate_fields(raw_municipios, ("nome",), f"municípios de {sigla.strip()}")
     return [
         {
             "id": municipio["id"],
-            "nome": municipio["nome"],
-            "estado_id": estado["id"],
+            "nome": municipio["nome"].strip(),
+            "estado_id": estado_id,
         }
         for municipio in raw_municipios
     ]
