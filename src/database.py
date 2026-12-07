@@ -3,6 +3,10 @@ import unicodedata
 from pathlib import Path
 
 
+class DatabaseError(Exception):
+    """Exceção de domínio para falhas de integridade ou operação no SQLite."""
+
+
 def normalize_text(text: str) -> str:
     """Remove acentos (NFD) e converte para minúsculas para busca insensível a acentos."""
     decomposed = unicodedata.normalize("NFD", text.strip())
@@ -13,7 +17,7 @@ def normalize_text(text: str) -> str:
 
 
 def escape_like_prefix(prefix: str) -> str:
-    """Normaliza o prefixo e escapa curingas SQL LIKE (\, %, _) nesta ordem."""
+    r"""Normaliza o prefixo e escapa curingas SQL LIKE (\, %, _) nesta ordem."""
     normalized = normalize_text(prefix)
     return normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -28,64 +32,82 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
 
 def init_tables(conn: sqlite3.Connection) -> None:
     """Cria as tabelas estados e municipios caso ainda não existam."""
-    with conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS estados (
-                id INTEGER PRIMARY KEY,
-                sigla TEXT NOT NULL UNIQUE,
-                nome TEXT NOT NULL
-            );
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS municipios (
-                id INTEGER PRIMARY KEY,
-                nome TEXT NOT NULL,
-                nome_normalizado TEXT NOT NULL,
-                estado_id INTEGER NOT NULL,
-                FOREIGN KEY (estado_id) REFERENCES estados (id)
-            );
-            """
-        )
+    try:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS estados (
+                    id INTEGER PRIMARY KEY,
+                    sigla TEXT NOT NULL UNIQUE,
+                    nome TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS municipios (
+                    id INTEGER PRIMARY KEY,
+                    nome TEXT NOT NULL,
+                    nome_normalizado TEXT NOT NULL,
+                    estado_id INTEGER NOT NULL,
+                    FOREIGN KEY (estado_id) REFERENCES estados (id)
+                );
+                """
+            )
+    except sqlite3.OperationalError as err:
+        raise DatabaseError(
+            f"Erro operacional ao inicializar tabelas no banco: {err}"
+        ) from err
 
 
 def save_data(
     conn: sqlite3.Connection, estados: list[dict], municipios: list[dict]
 ) -> dict[str, int]:
-    """Persiste estados e municípios com INSERT OR IGNORE e retorna contagens reais."""
+    """Persiste estados e municípios com INSERT OR IGNORE e retorna contagens reais.
+
+    Raises:
+        DatabaseError: Em violações de integridade referencial (FK) ou falhas de I/O/lock.
+    """
     estados_inseridos = 0
     municipios_inseridos = 0
 
-    with conn:
-        cursor = conn.cursor()
+    try:
+        with conn:
+            cursor = conn.cursor()
 
-        for estado in estados:
-            cursor.execute(
-                """
-                INSERT OR IGNORE INTO estados (id, sigla, nome)
-                VALUES (?, ?, ?);
-                """,
-                (estado["id"], estado["sigla"], estado["nome"]),
-            )
-            estados_inseridos += cursor.rowcount
+            for estado in estados:
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO estados (id, sigla, nome)
+                    VALUES (?, ?, ?);
+                    """,
+                    (estado["id"], estado["sigla"], estado["nome"]),
+                )
+                estados_inseridos += cursor.rowcount
 
-        for municipio in municipios:
-            nome_limpo = municipio["nome"]
-            cursor.execute(
-                """
-                INSERT OR IGNORE INTO municipios (id, nome, nome_normalizado, estado_id)
-                VALUES (?, ?, ?, ?);
-                """,
-                (
-                    municipio["id"],
-                    nome_limpo,
-                    normalize_text(nome_limpo),
-                    municipio["estado_id"],
-                ),
-            )
-            municipios_inseridos += cursor.rowcount
+            for municipio in municipios:
+                nome_limpo = municipio["nome"]
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO municipios (id, nome, nome_normalizado, estado_id)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    (
+                        municipio["id"],
+                        nome_limpo,
+                        normalize_text(nome_limpo),
+                        municipio["estado_id"],
+                    ),
+                )
+                municipios_inseridos += cursor.rowcount
+    except sqlite3.IntegrityError as err:
+        raise DatabaseError(
+            f"Violação de integridade ao gravar dados (transação revertida): {err}"
+        ) from err
+    except sqlite3.OperationalError as err:
+        raise DatabaseError(
+            f"Falha operacional no banco de dados (disco ou arquivo travado): {err}"
+        ) from err
 
     return {
         "estados_inseridos": estados_inseridos,
@@ -112,12 +134,25 @@ def get_municipios_por_estado_stats(
 
 
 def get_estados_lideres(conn: sqlite3.Connection) -> list[tuple[str, str, int]]:
-    """Retorna o(s) estado(s) com maior número de municípios (inclui empates)."""
-    stats = get_municipios_por_estado_stats(conn)
-    if not stats:
-        return []
-    max_total = stats[0][2]
-    return [row for row in stats if row[2] == max_total]
+    """Retorna o(s) estado(s) com maior número de municípios via HAVING + subquery."""
+    cursor = conn.execute(
+        """
+        SELECT e.sigla, e.nome, COUNT(m.id) AS total
+        FROM estados e
+        INNER JOIN municipios m ON m.estado_id = e.id
+        GROUP BY e.id, e.sigla, e.nome
+        HAVING COUNT(m.id) = (
+            SELECT MAX(sub.total)
+            FROM (
+                SELECT COUNT(id) AS total
+                FROM municipios
+                GROUP BY estado_id
+            ) AS sub
+        )
+        ORDER BY e.sigla ASC;
+        """
+    )
+    return cursor.fetchall()
 
 
 def search_municipios_by_prefix(
@@ -130,6 +165,7 @@ def search_municipios_by_prefix(
     escaped_prefix = escape_like_prefix(prefixo)
     pattern = f"{escaped_prefix}%"
 
+    # Em Python '\\' representa uma única barra invertida '\' na query SQL final
     cursor = conn.execute(
         """
         SELECT m.nome, e.sigla
