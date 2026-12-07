@@ -124,7 +124,7 @@ def run() -> None:
 
     print_report(resumo_gravacao, stats, lideres, totais)
     export_stats_to_csv(stats, CSV_PATH)
-    print(f"\nResumo exportado com sucesso para: {CSV_PATH}")
+    print(f"\nResumo exportado com sucesso para: {CSV_PATH.relative_to(BASE_DIR)}")
 
     prefixo = prompt_search_prefix()
     if prefixo is not None:

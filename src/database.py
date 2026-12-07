@@ -193,7 +193,7 @@ def search_municipios_by_prefix(
         FROM municipios m
         INNER JOIN estados e ON e.id = m.estado_id
         WHERE m.nome_normalizado LIKE ? ESCAPE '\\'
-        ORDER BY m.nome ASC;
+        ORDER BY m.nome_normalizado ASC, m.nome ASC;
         """,
         (pattern,),
     )
